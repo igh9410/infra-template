@@ -1,0 +1,165 @@
+name: Terraform Plan
+
+on:
+  pull_request:
+    paths:
+      - "terraform/**"
+  workflow_dispatch:
+    inputs:
+      manual_root:
+        description: "Select all roots or one Terraform root from the UI dropdown"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - terraform/common/acm/prod
+          - terraform/common/cloudfront
+          - terraform/common/ecs/dev
+          - terraform/common/ecs/prod
+          - terraform/common/iam/prod
+          - terraform/common/network/dev
+          - terraform/common/network/prod
+          - terraform/my-project-api/dev
+          - terraform/my-project-api/prod
+          - terraform/my-project-web-frontend/dev
+      typed_roots:
+        description: "Optional typed Terraform root path(s), comma or newline separated; if set while manual_root=all, only these roots are planned"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: terraform-plan-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  AWS_REGION: ap-northeast-2
+  TF_INPUT: "0"
+  TF_IN_AUTOMATION: "1"
+
+jobs:
+  detect-roots:
+    name: Detect changed Terraform roots
+    runs-on: ubuntu-latest
+    outputs:
+      count: ${{ steps.detect.outputs.count }}
+      matrix: ${{ steps.detect.outputs.matrix }}
+      roots: ${{ steps.detect.outputs.roots }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed roots
+        id: detect
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MANUAL_ROOT: ${{ inputs.manual_root }}
+          TYPED_ROOTS: ${{ inputs.typed_roots }}
+          ALLOW_ALL_SELECTION: "1"
+          DEFAULT_TO_ALL_ON_EMPTY: "1"
+        run: bash scripts/detect-terraform-roots.sh
+
+      - name: Show selected roots
+        run: |
+          if [[ "${{ steps.detect.outputs.count }}" == "0" ]]; then
+            echo "No active Terraform roots were affected."
+          else
+            echo "Planning these roots: ${{ steps.detect.outputs.roots }}"
+          fi
+
+  plan:
+    name: Terraform plan (${{ matrix.root }})
+    runs-on: ubuntu-latest
+    needs: detect-roots
+    if: ${{ needs.detect-roots.outputs.count != '0' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.detect-roots.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.root }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4.0.0
+        with:
+          terraform_version: 1.14.2
+
+      - name: Assume dev GitHub role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_IAM_ROLE_ARN }}
+          role-duration-seconds: 3600
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform init
+        run: terraform init -reconfigure -input=false -no-color
+
+      - name: Terraform plan
+        run: |
+          plan_args=(-input=false -no-color -lock-timeout=5m)
+
+          if [[ -f terraform.tfvars ]]; then
+            plan_args+=(-var-file=terraform.tfvars)
+          fi
+
+          terraform plan "${plan_args[@]}"
+
+  no-changes:
+    name: No Terraform plan needed
+    runs-on: ubuntu-latest
+    needs: detect-roots
+    if: ${{ needs.detect-roots.outputs.count == '0' }}
+    steps:
+      - name: Skip
+        run: echo "No active Terraform roots were affected by this change."
+
+  notify-success:
+    name: Discord notify success
+    runs-on: ubuntu-latest
+    needs:
+      - detect-roots
+      - plan
+      - no-changes
+    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    steps:
+      - name: Discord notification
+        uses: Ilshidur/action-discord@master
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_INFRA_WEBHOOK }}
+        with:
+          args: >-
+            ✅ Terraform Plan succeeded for ${{ github.repository }} on ref
+            ${{ github.ref }}. Roots:
+            ${{ needs.detect-roots.outputs.roots || 'none' }}.
+            Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+  notify-failure:
+    name: Discord notify failure
+    runs-on: ubuntu-latest
+    needs:
+      - detect-roots
+      - plan
+      - no-changes
+    if: ${{ always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    steps:
+      - name: Discord notification
+        uses: Ilshidur/action-discord@master
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_INFRA_WEBHOOK }}
+        with:
+          args: >-
+            ❌ Terraform Plan failed for ${{ github.repository }} on ref
+            ${{ github.ref }}. Roots:
+            ${{ needs.detect-roots.outputs.roots || 'unknown' }}.
+            Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

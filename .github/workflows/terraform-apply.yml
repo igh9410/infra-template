@@ -1,0 +1,272 @@
+name: Terraform Apply
+
+on:
+  workflow_dispatch:
+    inputs:
+      manual_root:
+        description: "Select one Terraform root or leave empty and use typed_roots"
+        required: true
+        default: "none"
+        type: choice
+        options:
+          - none
+          - terraform/common/acm/prod
+          - terraform/common/cloudfront
+          - terraform/common/ecs/dev
+          - terraform/common/ecs/prod
+          - terraform/common/iam/prod
+          - terraform/common/network/dev
+          - terraform/common/network/prod
+          - terraform/my-project-api/dev
+          - terraform/my-project-api/prod
+          - terraform/my-project-web-frontend/dev
+      typed_roots:
+        description: "Optional typed Terraform root path(s), comma or newline separated"
+        required: false
+        type: string
+      apply_mode:
+        description: "Apply immediately or wait for the terraform-apply environment approval after plan"
+        required: true
+        default: "require_approval"
+        type: choice
+        options:
+          - immediate
+          - require_approval
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: terraform-apply-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-northeast-2
+  TF_INPUT: "0"
+  TF_IN_AUTOMATION: "1"
+
+jobs:
+  detect-roots:
+    name: Detect selected Terraform roots
+    runs-on: ubuntu-latest
+    outputs:
+      count: ${{ steps.detect.outputs.count }}
+      matrix: ${{ steps.detect.outputs.matrix }}
+      roots: ${{ steps.detect.outputs.roots }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect selected roots
+        id: detect
+        env:
+          MANUAL_ROOT: ${{ inputs.manual_root }}
+          TYPED_ROOTS: ${{ inputs.typed_roots }}
+          ALLOW_ALL_SELECTION: "0"
+          DEFAULT_TO_ALL_ON_EMPTY: "0"
+        run: bash scripts/detect-terraform-roots.sh
+
+      - name: Show selected roots
+        run: |
+          echo "Apply mode: ${{ inputs.apply_mode }}"
+          echo "Selected roots: ${{ steps.detect.outputs.roots }}"
+
+  plan:
+    name: Terraform plan (${{ matrix.root }})
+    runs-on: ubuntu-latest
+    needs: detect-roots
+    if: ${{ needs.detect-roots.outputs.count != '0' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.detect-roots.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.root }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4.0.0
+        with:
+          terraform_version: 1.14.2
+
+      - name: Assume dev GitHub role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_IAM_ROLE_ARN }}
+          role-duration-seconds: 3600
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Build artifact metadata
+        id: meta
+        env:
+          ROOT: ${{ matrix.root }}
+        run: echo "slug=${ROOT//\//__}" >> "$GITHUB_OUTPUT"
+
+      - name: Terraform init
+        run: terraform init -reconfigure -input=false -no-color
+
+      - name: Terraform plan
+        run: |
+          plan_args=(-input=false -no-color -lock-timeout=5m -out=tfplan)
+
+          if [[ -f terraform.tfvars ]]; then
+            plan_args+=(-var-file=terraform.tfvars)
+          fi
+
+          terraform plan "${plan_args[@]}"
+          terraform show -no-color tfplan > tfplan.txt
+
+      - name: Upload saved plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan-${{ steps.meta.outputs.slug }}
+          path: |
+            ${{ matrix.root }}/tfplan
+            ${{ matrix.root }}/tfplan.txt
+          if-no-files-found: error
+
+  apply:
+    name: Terraform apply (${{ matrix.root }})
+    runs-on: ubuntu-latest
+    needs:
+      - detect-roots
+      - plan
+    if: ${{ needs.detect-roots.outputs.count != '0' && inputs.apply_mode == 'immediate' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.detect-roots.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.root }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.14.2
+
+      - name: Assume dev GitHub role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_IAM_ROLE_ARN }}
+          role-duration-seconds: 3600
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Build artifact metadata
+        id: meta
+        env:
+          ROOT: ${{ matrix.root }}
+        run: echo "slug=${ROOT//\//__}" >> "$GITHUB_OUTPUT"
+
+      - name: Terraform init
+        run: terraform init -reconfigure -input=false -no-color
+
+      - name: Download saved plan
+        uses: actions/download-artifact@v4
+        with:
+          name: terraform-plan-${{ steps.meta.outputs.slug }}
+          path: ${{ matrix.root }}
+
+      - name: Terraform apply
+        run: terraform apply -input=false -no-color tfplan
+
+  apply-with-approval:
+    name: Terraform apply with approval (${{ matrix.root }})
+    runs-on: ubuntu-latest
+    needs:
+      - detect-roots
+      - plan
+    if: ${{ needs.detect-roots.outputs.count != '0' && inputs.apply_mode == 'require_approval' }}
+    environment:
+      name: terraform-apply
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.detect-roots.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.root }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.14.2
+
+      - name: Assume dev GitHub role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_IAM_ROLE_ARN }}
+          role-duration-seconds: 3600
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Build artifact metadata
+        id: meta
+        env:
+          ROOT: ${{ matrix.root }}
+        run: echo "slug=${ROOT//\//__}" >> "$GITHUB_OUTPUT"
+
+      - name: Terraform init
+        run: terraform init -reconfigure -input=false -no-color
+
+      - name: Download saved plan
+        uses: actions/download-artifact@v4
+        with:
+          name: terraform-plan-${{ steps.meta.outputs.slug }}
+          path: ${{ matrix.root }}
+
+      - name: Terraform apply
+        run: terraform apply -input=false -no-color tfplan
+
+  notify-success:
+    name: Discord notify success
+    runs-on: ubuntu-latest
+    needs:
+      - detect-roots
+      - plan
+      - apply
+      - apply-with-approval
+    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    steps:
+      - name: Discord notification
+        uses: Ilshidur/action-discord@master
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_INFRA_WEBHOOK }}
+        with:
+          args: >-
+            ✅ Terraform Apply succeeded for ${{ github.repository }} on ref
+            ${{ github.ref }}. Mode: ${{ inputs.apply_mode }}. Roots:
+            ${{ needs.detect-roots.outputs.roots || 'unknown' }}.
+            Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+  notify-failure:
+    name: Discord notify failure
+    runs-on: ubuntu-latest
+    needs:
+      - detect-roots
+      - plan
+      - apply
+      - apply-with-approval
+    if: ${{ always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    steps:
+      - name: Discord notification
+        uses: Ilshidur/action-discord@master
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_INFRA_WEBHOOK }}
+        with:
+          args: >-
+            ❌ Terraform Apply failed for ${{ github.repository }} on ref
+            ${{ github.ref }}. Mode: ${{ inputs.apply_mode }}. Roots:
+            ${{ needs.detect-roots.outputs.roots || 'unknown' }}.
+            Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
